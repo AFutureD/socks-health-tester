@@ -1,0 +1,37 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build outputs
+/build/
+*.app/
+*.dmg
+*.pkg
+/coverage/
+*.out
+*.test
+
+# Go
+/core/healthcore
+/core/proxypulse
+
+# IDE & Editors
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+*.swp
+*.swo
+*~
+
+# Logs & local temporary data
+*.log
+.env
+.env.*
+local_*.yaml
+local_*.yml
+*.local.yaml
+*.local.yml
