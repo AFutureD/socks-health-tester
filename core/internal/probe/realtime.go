@@ -40,7 +40,8 @@ var (
 	}
 	defaultUplinkTargets = []uplinkEndpoint{
 		{Name: "Cloudflare Edge", URL: "https://speed.cloudflare.com/__up"},
-		{Name: "Postman Echo", URL: "https://postman-echo.com/post"},
+		{Name: "HTTPBun Edge", URL: "https://httpbun.com/post"},
+		{Name: "Zuplo Echo", URL: "https://echo.zuplo.io/"},
 	}
 	defaultUplinkSmallBytes     = 512 * 1024  // 512 KB threshold tier
 	defaultUplinkSustainedBytes = 1536 * 1024 // 1.5 MB sustained tier (~2 MB total)

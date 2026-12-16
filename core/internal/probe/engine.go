@@ -165,7 +165,8 @@ func EvaluateNode(
 		report.Connectivity.Burst = RunBurst(ctx, proxy, cfg)
 	}
 
-	// Stage 3: Protocol Completeness, Exit Quality, Long-Connection Idle Survival, Blackhole/Zombie-Pool Reuse, and Realtime Media/Uplink in parallel!
+	// Stage 3: Stagger lightweight protocol/exit/service checks before heavy RealtimeMedia uplink
+	// so sustained 512KB/1.5MB uploads never starve concurrent service/DNS/MTU probes on fragile links.
 	var wg sync.WaitGroup
 	var protoRes types.ProtocolResult
 	var exitRes types.ExitQualityResult
@@ -173,10 +174,12 @@ func EvaluateNode(
 	var stallRes types.StallBlackholeResult
 	var rtRes types.RealtimeMediaResult
 
+	lightDone := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		stage("protocol", "正在检测 UDP/NAT、DNS 健康度、IPv4/IPv6 黑洞与 MTU...")
+		defer close(lightDone)
+		stage("protocol", "正在检测 UDP/NAT、DNS 健康度、IPv4/IPv6 黑洞与双向 MTU...")
 		protoRes = RunProtocol(ctx, proxy, cfg, tlsIntegrity)
 		if cfg.EnableExitQuality && ctx.Err() == nil {
 			stage("exit_quality", "正在检测出口 IP 声誉、人机验证与目标业务可达性...")
@@ -205,8 +208,17 @@ func EvaluateNode(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Wait for lightweight protocol/exit/service checks to finish before heavy uplink stress
+			select {
+			case <-lightDone:
+			case <-ctx.Done():
+				return
+			}
 			stage("realtime_media", "正在检测持续上行吞吐、Bufferbloat 与 1196B 实时 UDP 媒体流...")
-			rtRes = RunRealtimeMedia(ctx, task.Mapping, proxy, cfg)
+			rtCfg := cfg
+			// Already waited past lightweight checks (~4-6s), avoid redundant extra delay
+			rtCfg.LongConnDurationSec = 0
+			rtRes = RunRealtimeMedia(ctx, task.Mapping, proxy, rtCfg)
 		}()
 	}
 

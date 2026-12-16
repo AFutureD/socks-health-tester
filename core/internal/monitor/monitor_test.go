@@ -151,4 +151,26 @@ func TestMonitorChecksLiveUpdateAndDeepEvaluation(t *testing.T) {
 	if len(issues) != 10 || len(incidents) != 10 {
 		t.Fatalf("expected 10 deep-check issues/incidents, got issues=%d (%v) incidents=%d", len(issues), issues, len(incidents))
 	}
+
+	// Verify uplink large-packet MTU blackhole produces a dedicated descriptive issue
+	bhDeep := &types.MonitorDeepCheckResult{
+		Cycle:     2,
+		CheckedAt: time.Now().UTC(),
+		Protocol: types.ProtocolResult{
+			MTUPayload: types.MTUResult{
+				Tested:            true,
+				OK:                false,
+				UplinkTested:      true,
+				UplinkOK:          false,
+				UplinkPacketBytes: 2048,
+				UplinkAttempts:    3,
+				UplinkSuccesses:   0,
+				UplinkBlackhole:   true,
+			},
+		},
+	}
+	bhIssues, _ := EvaluateDeepCheckIssues("n1", "新加坡 01", bhDeep.CheckedAt, bhDeep)
+	if len(bhIssues) != 1 || bhIssues[0] != "上行大包 MTU 黑洞" {
+		t.Fatalf("expected 上行大包 MTU 黑洞 issue, got %v", bhIssues)
+	}
 }

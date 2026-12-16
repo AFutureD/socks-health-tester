@@ -335,7 +335,7 @@ func (a *App) renderSettingsContent(c *ui.Context, pal palette, inModal bool) {
 			if switchRow(c, pal, "sw-v6", "IPv6 静默黑洞检查", "识别返回 AAAA 但 IPv6 静默超时的回退陷阱", &a.probeConfig.EnableIPv6) {
 				a.saveSettings()
 			}
-			if switchRow(c, pal, "sw-mtu", "32KB 中包下行 / MTU", "验证分片丢包与中途断流", &a.probeConfig.EnableMTU) {
+			if switchRow(c, pal, "sw-mtu", "双向 MTU / 上行大包", "验证 32KB 下行与 ≥1.5KB 上行大包/PQ-TLS 黑洞", &a.probeConfig.EnableMTU) {
 				a.saveSettings()
 			}
 		})
@@ -717,7 +717,7 @@ func (a *App) viewModals(c *ui.Context, pal palette) {
 					if switchRow(c, pal, "msw-v6", "IPv6 静默黑洞检查", "识别返回 AAAA 但 IPv6 静默超时的回退陷阱", &a.monChecks.IPv6) {
 						a.ApplyMonitorChecks()
 					}
-					if switchRow(c, pal, "msw-mtu", "32KB 中包下行 / MTU", "验证分片丢包与中途断流", &a.monChecks.MTU) {
+					if switchRow(c, pal, "msw-mtu", "双向 MTU / 上行大包", "验证 32KB 下行与 ≥1.5KB 上行大包/PQ-TLS 黑洞", &a.monChecks.MTU) {
 						a.ApplyMonitorChecks()
 					}
 					if switchRow(c, pal, "msw-exit", "出口纯净度与人机验证", "识别原生家宽 / 商用 / 机房 IP 及验证码摩擦", &a.monChecks.ExitQuality) {

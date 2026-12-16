@@ -1,13 +1,16 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -452,8 +455,24 @@ func extractIPFromBody(body string) string {
 	return ""
 }
 
-// probeMTUPayload fetches a deterministic 32KB payload through the proxy to catch MTU blackholes,
-// PMTU fragmentation drops, or mid-stream resets without performing a bandwidth speedtest.
+// Package-level defaults allow deterministic local mocking in unit tests.
+var (
+	defaultMTUDownlinkURLs = []string{
+		"https://speed.cloudflare.com/__down?bytes=32768",
+		"https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+	}
+	defaultMTUUplinkURLs = []string{
+		"https://speed.cloudflare.com/__up",
+		"https://httpbun.com/post",
+		"https://echo.zuplo.io/",
+	}
+	defaultMTUSmallProbeURL = "https://www.gstatic.com/generate_204"
+	defaultMTUUplinkBytes   = 2048 // >= 1.5KB forces full-MSS uplink packets + PQ-TLS ClientHello path
+	defaultMTUUplinkTries   = 3
+)
+
+// probeMTUPayload checks both 32KB downlink integrity and >=1.5KB large-packet uplink PMTU
+// to catch asymmetric uplink/PQ-TLS blackholes as well as downlink fragmentation drops.
 func probeMTUPayload(ctx context.Context, proxy C.Proxy, timeout time.Duration) types.MTUResult {
 	const expected = 32768
 	res := types.MTUResult{
@@ -461,32 +480,173 @@ func probeMTUPayload(ctx context.Context, proxy C.Proxy, timeout time.Duration) 
 		ExpectedBytes: expected,
 	}
 
+	// 1. 32KB Downlink integrity check (with non-speedtest CDN fallback for providers blocking speed.cloudflare.com)
+	downOK := false
 	client := NewHTTPClient(proxy, timeout, true)
-	t0 := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=32768", nil)
+	for _, u := range defaultMTUDownlinkURLs {
+		if ctx.Err() != nil {
+			break
+		}
+		t0 := time.Now()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			res.Error = err.Error()
+			continue
+		}
+		req.Header.Set("User-Agent", "ProxyPulse-HealthTester/1.0")
+		req.Header.Set("Accept-Encoding", "identity")
+		resp, err := client.Do(req)
+		if err != nil {
+			res.RTTMs = time.Since(t0).Milliseconds()
+			res.Error = fmt.Sprintf("下行 32KB 中包请求失败: %v", err)
+			continue
+		}
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, expected))
+		_ = resp.Body.Close()
+		res.RTTMs = time.Since(t0).Milliseconds()
+		res.ReceivedBytes = int(n)
+		if readErr != nil {
+			res.Error = fmt.Sprintf("下行 32KB 中包读取中断 (MTU/RST 风险): %v", readErr)
+			continue
+		}
+		if resp.StatusCode == 200 && int(n) >= expected {
+			downOK = true
+			res.Error = ""
+			break
+		}
+		res.Error = fmt.Sprintf("下行接收字节不足 (%d / %d, HTTP %d)", n, expected, resp.StatusCode)
+	}
+
+	// 2. Large-packet (>=1.5KB) Uplink PMTU check (3 fresh lightweight POSTs, ~6KB total)
+	if ctx.Err() == nil {
+		probeUplinkLargePacketMTU(ctx, proxy, minDuration(timeout, 4500*time.Millisecond), &res)
+	}
+
+	if res.UplinkTested {
+		res.OK = downOK && res.UplinkOK
+	} else {
+		res.OK = downOK
+	}
+	return res
+}
+
+func probeUplinkLargePacketMTU(ctx context.Context, proxy C.Proxy, timeout time.Duration, dst *types.MTUResult) {
+	dst.UplinkTested = true
+	dst.UplinkPacketBytes = defaultMTUUplinkBytes
+	dst.UplinkAttempts = defaultMTUUplinkTries
+
+	payload := make([]byte, defaultMTUUplinkBytes)
+	_, _ = rand.Read(payload)
+
+	client := NewHTTPClient(proxy, timeout, true)
+	var lastErr string
+	successes := 0
+	chosenURL := ""
+
+	for i := 0; i < defaultMTUUplinkTries; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		urls := defaultMTUUplinkURLs
+		if chosenURL != "" {
+			urls = []string{chosenURL}
+		}
+		attemptOK := false
+		for _, u := range urls {
+			if ctx.Err() != nil {
+				break
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(payload))
+			if err != nil {
+				cancel()
+				lastErr = err.Error()
+				continue
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.ContentLength = int64(len(payload))
+			resp, err := client.Do(req)
+			cancel()
+			if err != nil {
+				lastErr = err.Error()
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				chosenURL = u
+				attemptOK = true
+				break
+			}
+			lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		if attemptOK {
+			successes++
+		}
+	}
+
+	dst.UplinkSuccesses = successes
+	// Require at least 2/3 large uplink packets to succeed; otherwise check if small packets still pass
+	// (confirming an asymmetric uplink large-packet / PQ-TLS MTU blackhole).
+	if successes*3 >= defaultMTUUplinkTries*2 {
+		dst.UplinkOK = true
+		return
+	}
+	dst.UplinkOK = false
+	if probeSmallPacketSanity(ctx, proxy, minDuration(timeout, 3500*time.Millisecond)) {
+		dst.UplinkBlackhole = true
+	}
+	if dst.Error == "" {
+		if dst.UplinkBlackhole {
+			dst.Error = fmt.Sprintf("上行大包/PQ-TLS MTU 黑洞（小包可通，%dB 上行仅 %d/%d 成功: %s）",
+				dst.UplinkPacketBytes, successes, dst.UplinkAttempts, lastErr)
+		} else {
+			dst.Error = fmt.Sprintf("%dB 上行大包探测失败 (%d/%d): %s",
+				dst.UplinkPacketBytes, successes, dst.UplinkAttempts, lastErr)
+		}
+	}
+}
+
+// probeSmallPacketSanity checks whether a compact (<300B) classic-TLS (X25519) or HTTP request
+// succeeds through the proxy, distinguishing an uplink large-packet blackhole from total outage.
+func probeSmallPacketSanity(ctx context.Context, proxy C.Proxy, timeout time.Duration) bool {
+	smallClient := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   timeout,
+			ResponseHeaderTimeout: timeout,
+			TLSClientConfig: &tls.Config{
+				MinVersion:       tls.VersionTLS12,
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+				NextProtos:       []string{"http/1.1"},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, portStr, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				p, err := strconv.Atoi(portStr)
+				if err != nil || p <= 0 || p > 65535 {
+					return nil, fmt.Errorf("无效端口: %s", portStr)
+				}
+				return DialTCP(ctx, proxy, host, uint16(p))
+			},
+		},
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, defaultMTUSmallProbeURL, nil)
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return false
 	}
 	req.Header.Set("User-Agent", "ProxyPulse-HealthTester/1.0")
-	resp, err := client.Do(req)
+	resp, err := smallClient.Do(req)
 	if err != nil {
-		res.Error = fmt.Sprintf("中包测试请求失败: %v", err)
-		return res
+		return false
 	}
-	defer resp.Body.Close()
-
-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1024))
-	res.RTTMs = time.Since(t0).Milliseconds()
-	res.ReceivedBytes = int(n)
-	if err != nil {
-		res.Error = fmt.Sprintf("中包读取中断 (MTU/RST 风险): %v", err)
-		return res
-	}
-	if resp.StatusCode == 200 && int(n) >= expected {
-		res.OK = true
-		return res
-	}
-	res.Error = fmt.Sprintf("接收字节不足 (%d / %d, HTTP %d)", n, expected, resp.StatusCode)
-	return res
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }

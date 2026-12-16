@@ -445,6 +445,7 @@ func (s *Session) probeNodeOnce(cycleNum, nodeIdx int, mn *monitoredNode) {
 		Stalled:        stalled,
 		RetryRecovered: retryRecovered,
 		RetryMs:        retryMs,
+		ProxyDialMs:    out.ProxyDialMs,
 		TotalMs:        out.TotalMs,
 		TLSMs:          out.TLSHandshakeMs,
 		HTTPStatus:     out.HTTPStatus,
@@ -490,11 +491,16 @@ func (s *Session) probeNodeOnce(cycleNum, nodeIdx int, mn *monitoredNode) {
 		mn.stats.BlackholeCount++
 		lowerErr := strings.ToLower(errStr)
 		isTLS := strings.Contains(lowerErr, "tls") || strings.Contains(lowerErr, "handshake") || strings.Contains(lowerErr, "bad record mac")
+		isTLSEOF := isTLS && strings.Contains(lowerErr, "eof")
 		if isTLS {
 			mn.stats.TLSErrorCount++
 		}
 		if retryRecovered {
 			mn.stats.RetryRecoveredCount++
+			detail := fmt.Sprintf("访问 %s 首连失败（%s），立即重试 %dms 秒开！", orig.name, errStr, retryMs)
+			if isTLSEOF && out.ProxyDialMs > 0 {
+				detail = fmt.Sprintf("访问 %s TCP 建连已通(%dms) 但 TLS 握手 EOF（疑似上行大包/PQ-TLS 黑洞），立即重试 %dms 秒开！", orig.name, out.ProxyDialMs, retryMs)
+			}
 			incident = &types.MonitorIncident{
 				ID:        newIncID(),
 				Timestamp: now,
@@ -503,12 +509,16 @@ func (s *Session) probeNodeOnce(cycleNum, nodeIdx int, mn *monitoredNode) {
 				Kind:      "blackhole_recovered",
 				Severity:  "critical",
 				Origin:    orig.name,
-				Detail:    fmt.Sprintf("访问 %s 首连失败（%s），立即重试 %dms 秒开！", orig.name, errStr, retryMs),
+				Detail:    detail,
 			}
 		} else {
 			kind := "probe_failed"
+			detail := fmt.Sprintf("访问 %s 失败（连续第 %d 次）：%s", orig.name, mn.stats.ConsecutiveFailures, errStr)
 			if isTLS {
 				kind = "tls_timeout"
+				if isTLSEOF && out.ProxyDialMs > 0 {
+					detail = fmt.Sprintf("访问 %s TCP 建连已通(%dms) 但 TLS 握手 EOF（疑似上行大包/PQ-TLS 黑洞，连续第 %d 次）", orig.name, out.ProxyDialMs, mn.stats.ConsecutiveFailures)
+				}
 			}
 			incident = &types.MonitorIncident{
 				ID:        newIncID(),
@@ -518,7 +528,7 @@ func (s *Session) probeNodeOnce(cycleNum, nodeIdx int, mn *monitoredNode) {
 				Kind:      kind,
 				Severity:  "critical",
 				Origin:    orig.name,
-				Detail:    fmt.Sprintf("访问 %s 失败（连续第 %d 次）：%s", orig.name, mn.stats.ConsecutiveFailures, errStr),
+				Detail:    detail,
 			}
 		}
 	}
@@ -574,11 +584,14 @@ func (s *Session) runDeepChecksForNode(cycleNum int, mn *monitoredNode, checks t
 	var stallRes types.StallBlackholeResult
 	var rtRes types.RealtimeMediaResult
 
+	// Phase 1: Lightweight Protocol + ExitQuality + Services run uncontested before heavy uplink stress
+	lightDone := make(chan struct{})
 	needProto := checks.UDP || checks.DNS || checks.IPv6 || checks.MTU
 	if needProto || checks.ExitQuality || checks.Services {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer close(lightDone)
 			ipv4Exit := ""
 			if needProto && s.ctx.Err() == nil {
 				pCfg := types.ProbeConfig{
@@ -603,6 +616,8 @@ func (s *Session) runDeepChecksForNode(cycleNum int, mn *monitoredNode, checks t
 				servicesRes = probe.RunTargetServices(s.ctx, mn.proxy, timeout)
 			}
 		}()
+	} else {
+		close(lightDone)
 	}
 
 	if checks.LongConn && s.ctx.Err() == nil {
@@ -632,17 +647,24 @@ func (s *Session) runDeepChecksForNode(cycleNum int, mn *monitoredNode, checks t
 		}()
 	}
 
+	// Phase 2: Heavy RealtimeMedia (512KB/1.5MB uplink + 48x UDP) waits for lightweight Protocol/Exit/Services
+	// to complete first so upload saturation never starves concurrent service or DNS probes.
 	if checks.RealtimeMedia && s.ctx.Err() == nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			select {
+			case <-lightDone:
+			case <-s.ctx.Done():
+				return
+			}
 			rtCfg := types.ProbeConfig{
 				TimeoutMs:           timeoutMs,
 				EnableRealtimeMedia: true,
 				EnableUDP:           true,
 			}
-			if checks.LongConn {
-				// Overlap with LongConn's silent idle window to avoid extra wall time & interference
+			// Only apply LongConn active-beat sleep if Phase 1 was skipped (no lightweight checks waited).
+			if checks.LongConn && !(needProto || checks.ExitQuality || checks.Services) {
 				rtCfg.LongConnDurationSec = checks.LongConnDurationSec
 			}
 			rtRes = probe.RunRealtimeMedia(s.ctx, mn.task.Mapping, mn.proxy, rtCfg)
@@ -770,7 +792,18 @@ func EvaluateDeepCheckIssues(nodeID, nodeName string, ts time.Time, deep *types.
 		add("IPv6 黑洞", "protocol_issue", "warning", "检测到 IPv6 静默黑洞或双栈回退陷阱")
 	}
 	if deep.Protocol.MTUPayload.Tested && !deep.Protocol.MTUPayload.OK {
-		add("MTU 分片异常", "protocol_issue", "warning", "32KB 中包下行失败或中途断流")
+		mtu := deep.Protocol.MTUPayload
+		if mtu.UplinkBlackhole {
+			add("上行大包 MTU 黑洞", "protocol_issue", "warning",
+				fmt.Sprintf("小包可通但 %dB 上行大包/PQ-TLS 首包异常（%d/%d 通过），现代浏览器与 API 易遇 3s EOF",
+					mtu.UplinkPacketBytes, mtu.UplinkSuccesses, mtu.UplinkAttempts))
+		} else if mtu.UplinkTested && !mtu.UplinkOK {
+			add("上行大包异常", "protocol_issue", "warning",
+				fmt.Sprintf("%dB 上行大包探测失败（%d/%d 通过），存在 PMTU/分片丢包风险",
+					mtu.UplinkPacketBytes, mtu.UplinkSuccesses, mtu.UplinkAttempts))
+		} else {
+			add("MTU 分片异常", "protocol_issue", "warning", "32KB 中包下行失败或中途断流")
+		}
 	}
 
 	if deep.ExitQuality.Tested && deep.ExitQuality.CaptchaCheck.FrictionLevel == "high" {

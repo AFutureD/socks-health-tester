@@ -109,7 +109,9 @@ func RunExitQuality(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res.Services = probeTargetServices(ctx, client)
+			// Use a dedicated no-keepalive client for service checks with bounded concurrency and retry
+			svcClient := NewHTTPClient(proxy, timeout, true)
+			res.Services = probeTargetServices(ctx, svcClient)
 		}()
 	}
 
@@ -362,12 +364,35 @@ type serviceTarget struct {
 
 // RunTargetServices probes key AI, dev, and media service reachability without running GeoIP/Captcha checks.
 func RunTargetServices(ctx context.Context, proxy C.Proxy, timeout time.Duration) []types.ServiceCheck {
-	client := NewHTTPClient(proxy, timeout, false)
+	client := NewHTTPClient(proxy, timeout, true)
 	return probeTargetServices(ctx, client)
 }
 
-func probeTargetServices(ctx context.Context, client *http.Client) []types.ServiceCheck {
-	targets := []serviceTarget{
+func checkGeminiResponse(status int, _ http.Header, body string) (bool, bool, string) {
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "location is not supported") ||
+		(strings.Contains(lower, "country") && strings.Contains(lower, "not supported")) {
+		return false, true, "地区不支持 Gemini"
+	}
+	if status == 400 && (strings.Contains(lower, "api key not valid") || strings.Contains(lower, "api_key_invalid")) {
+		return true, false, "API 正常可达"
+	}
+	if status == 403 && (strings.Contains(lower, "api key") ||
+		strings.Contains(lower, "permission denied on the service") ||
+		strings.Contains(lower, "access_denied")) {
+		return true, false, "API 正常可达"
+	}
+	if status == 400 || status == 401 || status == 200 {
+		return true, false, "API 正常可达"
+	}
+	if status == 403 {
+		return false, true, "返回 403 拦截"
+	}
+	return status > 0 && status < 500, false, fmt.Sprintf("HTTP %d", status)
+}
+
+var defaultServiceTargets = func() []serviceTarget {
+	return []serviceTarget{
 		{
 			Name:     "OpenAI API",
 			Category: "ai",
@@ -407,23 +432,10 @@ func probeTargetServices(ctx context.Context, client *http.Client) []types.Servi
 		{
 			Name:     "Google Gemini",
 			Category: "ai",
-			URL:      "https://generativelanguage.googleapis.com/v1beta/models",
-			Check: func(status int, h http.Header, body string) (bool, bool, string) {
-				lower := strings.ToLower(body)
-				if strings.Contains(lower, "location is not supported") {
-					return false, true, "地区不支持 Gemini"
-				}
-				if status == 403 && strings.Contains(lower, "api key") {
-					return true, false, "API 正常可达"
-				}
-				if status == 400 || status == 401 || status == 200 {
-					return true, false, "API 正常可达"
-				}
-				if status == 403 {
-					return false, true, "返回 403 拦截"
-				}
-				return status > 0 && status < 500, false, fmt.Sprintf("HTTP %d", status)
-			},
+			// Pass a dummy key so Google returns HTTP 400 API_KEY_INVALID in supported regions
+			// vs HTTP 400 "User location is not supported" in blocked regions (instead of generic keyless 403).
+			URL:   "https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyProxyPulseReachabilityCheck00",
+			Check: checkGeminiResponse,
 		},
 		{
 			Name:     "GitHub",
@@ -485,30 +497,76 @@ func probeTargetServices(ctx context.Context, client *http.Client) []types.Servi
 			},
 		},
 	}
+}
 
+func probeTargetServices(ctx context.Context, client *http.Client) []types.ServiceCheck {
+	targets := defaultServiceTargets()
+	return probeTargetServicesList(ctx, client, targets, 3)
+}
+
+func probeTargetServicesList(ctx context.Context, client *http.Client, targets []serviceTarget, maxConcurrent int) []types.ServiceCheck {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 3
+	}
 	results := make([]types.ServiceCheck, len(targets))
+	sem := make(chan struct{}, maxConcurrent)
 	var wg sync.WaitGroup
 	for i, tgt := range targets {
 		wg.Add(1)
 		go func(idx int, t serviceTarget) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = types.ServiceCheck{
+					Name:     t.Name,
+					Category: t.Category,
+					URL:      t.URL,
+					Note:     "检测已中止",
+				}
+				return
+			}
+
 			sc := types.ServiceCheck{
 				Name:     t.Name,
 				Category: t.Category,
 				URL:      t.URL,
 			}
-			t0 := time.Now()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
-			if err != nil {
-				sc.Note = err.Error()
-				results[idx] = sc
-				return
-			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-			req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
-			resp, err := client.Do(req)
-			sc.RTTMs = time.Since(t0).Milliseconds()
+			const maxAttempts = 2
+			var resp *http.Response
+			var err error
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+					break
+				}
+				t0 := time.Now()
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
+				if reqErr != nil {
+					sc.Note = reqErr.Error()
+					results[idx] = sc
+					return
+				}
+				req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+				req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+
+				resp, err = client.Do(req)
+				sc.RTTMs = time.Since(t0).Milliseconds()
+				if err == nil {
+					break
+				}
+				// Retry once on transient transport/TLS EOF errors so single-shot handshake jitter
+				// isn't falsely reported as the target service blocking the exit IP.
+				if attempt < maxAttempts && ctx.Err() == nil {
+					select {
+					case <-ctx.Done():
+					case <-time.After(150 * time.Millisecond):
+					}
+				}
+			}
+
 			if err != nil {
 				sc.Note = "连接失败/超时"
 				results[idx] = sc

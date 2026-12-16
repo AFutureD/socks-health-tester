@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -17,13 +18,18 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/convert"
+	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/proxypulse/healthcore/internal/types"
 	"gopkg.in/yaml.v3"
 )
 
 type clashDoc struct {
-	Proxies []map[string]any `yaml:"proxies"`
+	GlobalClientFingerprint string           `yaml:"global-client-fingerprint,omitempty"`
+	Hosts                   map[string]any   `yaml:"hosts,omitempty"`
+	Proxies                 []map[string]any `yaml:"proxies"`
 }
 
 // FetchSubscription downloads a remote Clash YAML or base64 subscription URL.
@@ -89,6 +95,8 @@ func extractFilename(cd string) string {
 
 // ParseRawConfig parses Clash/mihomo YAML, base64-encoded YAML, or V2Ray/share-link lists
 // into normalized proxy nodes and a canonical Clash YAML representation.
+// It reuses official mihomo UnmarshalRawConfig, HostValue/DomainTrie hosts matching,
+// ConvertsV2Ray, and adapter.ParseProxy without starting mihomo's global listeners/TUN/DNS.
 func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -96,13 +104,23 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 	}
 
 	var mappings []map[string]any
+	var rawHosts map[string]any
+	var globalFP string
 	var warnings []string
 
-	// 1. Try direct Clash YAML
-	var doc clashDoc
-	if err := yaml.Unmarshal([]byte(trimmed), &doc); err == nil && len(doc.Proxies) > 0 {
-		mappings = doc.Proxies
+	tryExtractClash := func(buf []byte) bool {
+		var doc clashDoc
+		if err := yaml.Unmarshal(buf, &doc); err == nil && len(doc.Proxies) > 0 {
+			mappings = doc.Proxies
+			rawHosts = doc.Hosts
+			globalFP = strings.TrimSpace(doc.GlobalClientFingerprint)
+			return true
+		}
+		return false
 	}
+
+	// 1. Try direct Clash/mihomo YAML
+	tryExtractClash([]byte(trimmed))
 
 	// 2. Try raw YAML array of proxies
 	if len(mappings) == 0 {
@@ -112,13 +130,10 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 		}
 	}
 
-	// 3. Try base64-decoded Clash YAML or mihomo share-link converter
+	// 3. Try base64-decoded Clash YAML or official mihomo share-link converter
 	if len(mappings) == 0 {
 		if decoded, ok := tryDecodeBase64(trimmed); ok {
-			var bDoc clashDoc
-			if err := yaml.Unmarshal(decoded, &bDoc); err == nil && len(bDoc.Proxies) > 0 {
-				mappings = bDoc.Proxies
-			}
+			tryExtractClash(decoded)
 		}
 	}
 	if len(mappings) == 0 {
@@ -131,13 +146,20 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 		return nil, nil, errors.New("未在配置中解析到任何代理节点（请确认包含 proxies 字段或有效的节点订阅）")
 	}
 
+	hostsMatcher, hostWarnings := buildProfileHosts(rawHosts)
+	warnings = append(warnings, hostWarnings...)
+
 	nodes := make([]types.ProxyNode, 0, len(mappings))
+	canonicalMappings := make([]map[string]any, 0, len(mappings))
 	validMappings := make([]map[string]any, 0, len(mappings))
 	protocolCounts := make(map[string]int)
 	seenNames := make(map[string]int)
 
 	for i, m := range mappings {
 		normalized := normalizeMapping(m)
+		if globalFP != "" && asString(normalized["client-fingerprint"]) == "" {
+			normalized["client-fingerprint"] = globalFP
+		}
 		name := asString(normalized["name"])
 		if name == "" {
 			name = fmt.Sprintf("节点-%d", i+1)
@@ -149,33 +171,37 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 		}
 		seenNames[asString(m["name"])]++
 
-		// Validate via mihomo adapter.ParseProxy so unsupported/malformed entries are caught early.
-		proxy, err := adapter.ParseProxy(normalized)
+		origServer := asString(normalized["server"])
+		dialMapping := applyProfileHostMapping(normalized, hostsMatcher)
+
+		// Validate via official mihomo adapter.ParseProxy so unsupported/malformed entries are caught early.
+		proxy, err := adapter.ParseProxy(dialMapping)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("节点「%s」解析跳过: %v", name, err))
 			continue
 		}
 		_ = proxy.Close()
 
-		pType := strings.ToLower(asString(normalized["type"]))
+		pType := strings.ToLower(asString(dialMapping["type"]))
 		if pType == "" {
 			pType = strings.ToLower(proxy.Type().String())
 		}
-		server := asString(normalized["server"])
-		port := asInt(normalized["port"])
-		udp := asBool(normalized["udp"]) || proxy.SupportUDP()
+		effectiveServer := asString(dialMapping["server"])
+		port := asInt(dialMapping["port"])
+		udp := asBool(dialMapping["udp"]) || proxy.SupportUDP()
 
 		node := types.ProxyNode{
-			ID:             stableNodeID(name, pType, server, port),
+			ID:             stableNodeID(name, pType, origServer, port),
 			Name:           name,
 			Type:           pType,
-			Server:         server,
+			Server:         effectiveServer,
 			Port:           port,
 			UDPEnabled:     udp,
 			DeclaredRegion: InferRegion(name),
 		}
 		nodes = append(nodes, node)
-		validMappings = append(validMappings, normalized)
+		canonicalMappings = append(canonicalMappings, normalized)
+		validMappings = append(validMappings, dialMapping)
 		protocolCounts[pType]++
 	}
 
@@ -183,7 +209,11 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 		return nil, nil, fmt.Errorf("所有节点均无法通过 mihomo 校验: %s", strings.Join(warnings, "; "))
 	}
 
-	canonicalBytes, _ := yaml.Marshal(clashDoc{Proxies: validMappings})
+	canonicalBytes, _ := yaml.Marshal(clashDoc{
+		GlobalClientFingerprint: globalFP,
+		Hosts:                   rawHosts,
+		Proxies:                 canonicalMappings,
+	})
 	resp := &types.ParseProfileResponse{
 		Nodes:          nodes,
 		ProtocolCounts: protocolCounts,
@@ -191,6 +221,119 @@ func ParseRawConfig(raw string) (*types.ParseProfileResponse, []map[string]any, 
 		RawYAML:        string(canonicalBytes),
 	}
 	return resp, validMappings, nil
+}
+
+// buildProfileHosts reuses mihomo's official DomainTrie and resolver.HostValue
+// to build an isolated per-profile hosts matcher (supporting domain aliases, IPs, and wildcards).
+func buildProfileHosts(rawHosts map[string]any) (*resolver.Hosts, []string) {
+	if len(rawHosts) == 0 {
+		return nil, nil
+	}
+	tree := trie.New[resolver.HostValue]()
+	var warnings []string
+
+	for domain, anyValue := range rawHosts {
+		hosts, err := utils.ToStringSlice(anyValue)
+		if err != nil || len(hosts) == 0 {
+			continue
+		}
+		val, err := resolver.NewHostValue(hosts)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("hosts 规则「%s」解析跳过: %v", domain, err))
+			continue
+		}
+		if val.IsDomain {
+			// Guard against cyclic domain aliases (mirrors mihomo config.parseHosts)
+			cycle := strings.EqualFold(val.Domain, domain)
+			node := tree.Search(val.Domain)
+			for depth := 0; !cycle && node != nil && node.Data().IsDomain && depth < 16; depth++ {
+				if strings.EqualFold(node.Data().Domain, domain) {
+					cycle = true
+					break
+				}
+				node = tree.Search(node.Data().Domain)
+			}
+			if cycle {
+				warnings = append(warnings, fmt.Sprintf("hosts 规则「%s」存在循环引用，已跳过", domain))
+				continue
+			}
+		}
+		_ = tree.Insert(domain, val)
+	}
+	tree.Optimize()
+	h := resolver.NewHosts(tree)
+	return &h, warnings
+}
+
+// applyProfileHostMapping resolves a proxy server hostname against the profile's mihomo Hosts trie
+// while preserving the original hostname as TLS SNI / servername / plugin host when rewriting `server`.
+func applyProfileHostMapping(m map[string]any, hosts *resolver.Hosts) map[string]any {
+	if hosts == nil {
+		return m
+	}
+	origServer := asString(m["server"])
+	if origServer == "" {
+		return m
+	}
+	if _, err := netip.ParseAddr(strings.Trim(origServer, "[]")); err == nil {
+		return m
+	}
+
+	// Search with isDomain=false walks the full alias chain in mihomo's Hosts trie and returns
+	// the terminal HostValue (either IPs with isIP=true, or terminal domain with hv.IsDomain=true).
+	hv, isIP := hosts.Search(origServer, false)
+	if hv == nil {
+		return m
+	}
+
+	mappedServer := ""
+	if isIP && len(hv.IPs) > 0 {
+		mappedServer = hv.IPs[0].String()
+		for _, ip := range hv.IPs {
+			if ip.Is4() {
+				mappedServer = ip.String()
+				break
+			}
+		}
+	} else if hv.IsDomain && hv.Domain != "" {
+		mappedServer = hv.Domain
+	}
+
+	if mappedServer == "" || strings.EqualFold(mappedServer, origServer) {
+		return m
+	}
+
+	cp := make(map[string]any, len(m)+2)
+	for k, v := range m {
+		cp[k] = v
+	}
+
+	// Preserve original hostname as SNI/servername before redirecting `server` to relay host/IP.
+	pType := strings.ToLower(asString(cp["type"]))
+	switch pType {
+	case "trojan", "anytls", "hysteria", "hysteria2", "tuic", "juicity", "mieru":
+		if asString(cp["sni"]) == "" {
+			cp["sni"] = origServer
+		}
+	case "vmess", "vless":
+		if asString(cp["servername"]) == "" && asString(cp["sni"]) == "" {
+			cp["servername"] = origServer
+		}
+	case "ss":
+		if plugin := strings.ToLower(asString(cp["plugin"])); plugin != "" {
+			if opts, ok := cp["plugin-opts"].(map[string]any); ok && asString(opts["host"]) == "" {
+				optsCopy := make(map[string]any, len(opts)+1)
+				for k, v := range opts {
+					optsCopy[k] = v
+				}
+				optsCopy["host"] = origServer
+				cp["plugin-opts"] = optsCopy
+			}
+		}
+	}
+
+	cp["server"] = mappedServer
+	return cp
 }
 
 // BuildProxy compiles a single normalized mapping into a live mihomo constant.Proxy.

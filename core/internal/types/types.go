@@ -316,14 +316,21 @@ type TLSIntegrityResult struct {
 	Error         string `json:"error,omitempty"`
 }
 
-// MTUResult checks medium-sized payload integrity to catch MTU blackholes or mid-stream RSTs.
+// MTUResult checks medium-sized downlink and large-packet uplink payload integrity
+// to catch PMTU/MSS blackholes, PQ-TLS ClientHello drops, or mid-stream RSTs.
 type MTUResult struct {
-	Tested        bool   `json:"tested"`
-	OK            bool   `json:"ok"`
-	ExpectedBytes int    `json:"expectedBytes"`
-	ReceivedBytes int    `json:"receivedBytes"`
-	RTTMs         int64  `json:"rttMs"`
-	Error         string `json:"error,omitempty"`
+	Tested            bool   `json:"tested"`
+	OK                bool   `json:"ok"`
+	ExpectedBytes     int    `json:"expectedBytes"`
+	ReceivedBytes     int    `json:"receivedBytes"`
+	RTTMs             int64  `json:"rttMs"`
+	UplinkTested      bool   `json:"uplinkTested,omitempty"`
+	UplinkOK          bool   `json:"uplinkOk,omitempty"`
+	UplinkPacketBytes int    `json:"uplinkPacketBytes,omitempty"`
+	UplinkAttempts    int    `json:"uplinkAttempts,omitempty"`
+	UplinkSuccesses   int    `json:"uplinkSuccesses,omitempty"`
+	UplinkBlackhole   bool   `json:"uplinkBlackhole,omitempty"`
+	Error             string `json:"error,omitempty"`
 }
 
 // ProtocolResult covers Dimension 3: protocol & transport completeness.

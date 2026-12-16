@@ -292,14 +292,47 @@ func (a *App) renderMonitorIdle(c *ui.Context, pal palette, allPool []PoolNode) 
 	})
 }
 
+// originHealthLevel classifies a per-origin probe summary into "good" | "warn" | "bad"
+// so occasional transient drops (e.g. 3/4 or 39/40) appear amber rather than solid red.
+func originHealthLevel(successes, total int, p95Ms int64) string {
+	if total <= 0 {
+		return "good"
+	}
+	rate := float64(successes) / float64(total)
+	if successes == 0 || rate < 0.70 {
+		return "bad"
+	}
+	if successes < total || p95Ms >= 800 {
+		return "warn"
+	}
+	return "good"
+}
+
+func isLikelyTLSEOFBlackhole(st types.MonitorNodeStats, m IntervalMetrics) bool {
+	if m.FailedCount > 0 && m.Successes > 0 && m.TLSEOFCount*2 >= m.FailedCount {
+		return true
+	}
+	if st.DeepCheck != nil && st.DeepCheck.Protocol.MTUPayload.UplinkBlackhole && m.FailedCount > 0 {
+		return true
+	}
+	return false
+}
+
 func monitorRouteStateStyle(pal palette, st types.MonitorNodeStats, m IntervalMetrics) (ui.Color, ui.Color, string) {
 	if m.Total == 0 {
 		return pal.muted, pal.surfaceAlt, "刚发出首次轻触…"
 	}
+	tlsBlackhole := isLikelyTLSEOFBlackhole(st, m)
 	switch {
 	case st.State == "down" || m.Uptime < 0.80:
+		if tlsBlackhole {
+			return pal.red, pal.redSoft, fmt.Sprintf("握手黑洞 · %.0f%%", m.Uptime*100)
+		}
 		return pal.red, pal.redSoft, fmt.Sprintf("掉线偏多 · %.0f%%", m.Uptime*100)
 	case st.State == "flaky" || m.Uptime < 0.96 || m.P95Ms >= 950:
+		if tlsBlackhole {
+			return pal.amber, pal.amberSoft, fmt.Sprintf("偶发握手黑洞 · %.1f%%", m.Uptime*100)
+		}
 		return pal.amber, pal.amberSoft, fmt.Sprintf("偶有波动 · %.1f%%", m.Uptime*100)
 	default:
 		return pal.green, pal.greenSoft, fmt.Sprintf("一直很稳 · %.1f%%", m.Uptime*100)
@@ -445,6 +478,14 @@ func (a *App) renderMonitorDetailDrawer(c *ui.Context, pal palette, st types.Mon
 				})
 			})
 
+			// Diagnostic callout when repeated TLS EOFs / uplink large-packet blackhole are detected
+			if m.TLSEOFCount >= 2 || (st.DeepCheck != nil && st.DeepCheck.Protocol.MTUPayload.UplinkBlackhole) {
+				ui.Row(c).Background(pal.amberSoft).Border(1, withAlpha(pal.amber, 70)).Radius(11).Padding(10, 12).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, svgAlert).Width(15).Height(15).TextColor(pal.amber)
+					ui.Text(c, "TCP 建连正常但多次 TLS 握手 EOF（疑似上行 ≥1.2KB 大包 / 后量子 ClientHello 黑洞；小包或复用连接可能仍可连通，现代浏览器开新站或发长请求易卡 3s 断流）。").FontSize(11).TextColor(pal.amber).Wrap()
+				})
+			}
+
 			// B. Per-Origin Breakdown
 			byOrigin := make(map[string][]types.MonitorSample)
 			for _, s := range st.RecentSamples {
@@ -464,12 +505,7 @@ func (a *App) renderMonitorDetailDrawer(c *ui.Context, pal palette, st types.Mon
 							if om.Total == 0 {
 								continue
 							}
-							col, bg := pal.green, pal.greenSoft
-							if om.Successes < om.Total {
-								col, bg = pal.red, pal.redSoft
-							} else if om.P95Ms >= 800 {
-								col, bg = pal.amber, pal.amberSoft
-							}
+							col, bg := pal.levelColors(originHealthLevel(om.Successes, om.Total, om.P95Ms))
 							lbl := fmt.Sprintf("%s %d/%d · %dms", k, om.Successes, om.Total, om.AvgMs)
 							pillBadge(c, lbl, col, bg)
 						}
@@ -678,10 +714,18 @@ func (a *App) renderMonitorDeepCheckDrawerSection(c *ui.Context, pal palette, dc
 		}
 	}
 	if dc.Protocol.MTUPayload.Tested {
-		if dc.Protocol.MTUPayload.OK {
+		mtu := dc.Protocol.MTUPayload
+		switch {
+		case mtu.OK && mtu.UplinkTested:
+			add("双向 MTU", fmt.Sprintf("32KB 下行与 %dB 上行均通过", mtu.UplinkPacketBytes), "good")
+		case mtu.OK:
 			add("32KB MTU", "中包下行完整通过", "good")
-		} else {
-			add("32KB MTU", "分片失败或中途断流", "bad")
+		case mtu.UplinkBlackhole:
+			add("双向 MTU", fmt.Sprintf("下行正常 · 上行大包/PQ-TLS 黑洞 (%d/%d)", mtu.UplinkSuccesses, mtu.UplinkAttempts), "bad")
+		case mtu.UplinkTested && !mtu.UplinkOK:
+			add("双向 MTU", fmt.Sprintf("上行大包异常 (%d/%d)，存在 PMTU 丢包", mtu.UplinkSuccesses, mtu.UplinkAttempts), "bad")
+		default:
+			add("双向 MTU", "32KB 下行分片失败或中途断流", "bad")
 		}
 	}
 	if dc.ExitQuality.Tested {

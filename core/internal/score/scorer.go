@@ -693,7 +693,11 @@ func buildTags(r *types.NodeHealthReport) []types.TagItem {
 		}
 	}
 	if r.Protocol.MTUPayload.Tested && !r.Protocol.MTUPayload.OK {
-		add("mtu_issue", "中包传输异常/MTU风险", "negative")
+		if r.Protocol.MTUPayload.UplinkBlackhole {
+			add("mtu_uplink_blackhole", "上行大包/PQ-TLS MTU黑洞", "negative")
+		} else {
+			add("mtu_issue", "中包传输异常/MTU风险", "negative")
+		}
 	}
 
 	// Blackhole / Zombie Pool / Cold-Domain Stall tags

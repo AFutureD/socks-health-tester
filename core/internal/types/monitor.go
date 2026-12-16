@@ -141,6 +141,7 @@ type MonitorSample struct {
 	Stalled        bool      `json:"stalled"` // true if failed or >= 2500ms
 	RetryRecovered bool      `json:"retryRecovered"`
 	RetryMs        int64     `json:"retryMs,omitempty"`
+	ProxyDialMs    int64     `json:"proxyDialMs,omitempty"`
 	TotalMs        int64     `json:"totalMs"`
 	TLSMs          int64     `json:"tlsMs"`
 	HTTPStatus     int       `json:"httpStatus"`

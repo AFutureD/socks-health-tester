@@ -916,12 +916,7 @@ func (a *App) renderTechnicalDetails(c *ui.Context, pal palette, pn PoolNode, re
 			if len(rep.Connectivity.OriginStats) > 0 {
 				ui.Row(c).Gap(6).Wrap().Children(func() {
 					for _, o := range rep.Connectivity.OriginStats {
-						col, bg := pal.green, pal.greenSoft
-						if o.Successes < o.Attempts {
-							col, bg = pal.red, pal.redSoft
-						} else if o.P95Ms >= 800 {
-							col, bg = pal.amber, pal.amberSoft
-						}
+						col, bg := pal.levelColors(originHealthLevel(o.Successes, o.Attempts, o.P95Ms))
 						pillBadge(c, fmt.Sprintf("%s %d/%d · %dms", o.Name, o.Successes, o.Attempts, o.P95Ms), col, bg)
 					}
 				})
@@ -1012,6 +1007,19 @@ func (a *App) renderTechnicalDetails(c *ui.Context, pal palette, pn PoolNode, re
 				v6 = "黑洞"
 			}
 			checkRow(c, pal, "IPv4 / IPv6", pr.IPv4.Tested, pr.IPv4.OK && !pr.DualStackTrap, fmt.Sprintf("v4 %s · v6 %s", v4, v6))
+
+			if pr.MTUPayload.Tested {
+				mtu := pr.MTUPayload
+				mtuDetail := mtu.Error
+				if mtu.OK && mtu.UplinkTested {
+					mtuDetail = fmt.Sprintf("32KB 下行与 %dB 上行均通过", mtu.UplinkPacketBytes)
+				} else if mtu.OK {
+					mtuDetail = "32KB 下行完整通过"
+				} else if mtu.UplinkBlackhole {
+					mtuDetail = fmt.Sprintf("上行大包/PQ-TLS 黑洞 (%d/%d)", mtu.UplinkSuccesses, mtu.UplinkAttempts)
+				}
+				checkRow(c, pal, "双向 MTU", true, mtu.OK, mtuDetail)
+			}
 
 			if len(rep.ExitQuality.Services) > 0 {
 				ui.Row(c).Gap(6).Wrap().Padding(4, 0, 0, 0).Children(func() {

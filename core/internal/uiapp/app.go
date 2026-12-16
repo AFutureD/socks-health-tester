@@ -64,6 +64,8 @@ func (w MonitorWindow) Duration() time.Duration {
 type IntervalMetrics struct {
 	Total        int
 	Successes    int
+	FailedCount  int
+	TLSEOFCount  int
 	Uptime       float64
 	AvgMs        int64
 	MinMs        int64
@@ -73,6 +75,11 @@ type IntervalMetrics struct {
 	AvgTLSMs     int64
 	JitterMs     int64
 	StalledCount int
+}
+
+func isTLSEOFError(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return (strings.Contains(lower, "tls") || strings.Contains(lower, "handshake")) && strings.Contains(lower, "eof")
 }
 
 func ComputeIntervalMetrics(samples []types.MonitorSample, w MonitorWindow) IntervalMetrics {
@@ -94,11 +101,18 @@ func ComputeIntervalMetrics(samples []types.MonitorSample, w MonitorWindow) Inte
 	var okTotals []int64
 	var sumTotal, sumTLS int64
 	stalled := 0
+	failed := 0
+	tlsEOF := 0
 	for _, s := range filtered {
 		if s.OK {
 			okTotals = append(okTotals, s.TotalMs)
 			sumTotal += s.TotalMs
 			sumTLS += s.TLSMs
+		} else {
+			failed++
+			if isTLSEOFError(s.Error) {
+				tlsEOF++
+			}
 		}
 		if s.Stalled {
 			stalled++
@@ -107,6 +121,8 @@ func ComputeIntervalMetrics(samples []types.MonitorSample, w MonitorWindow) Inte
 	out := IntervalMetrics{
 		Total:        len(filtered),
 		Successes:    len(okTotals),
+		FailedCount:  failed,
+		TLSEOFCount:  tlsEOF,
 		Uptime:       float64(len(okTotals)) / float64(len(filtered)),
 		StalledCount: stalled,
 	}

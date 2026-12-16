@@ -33,6 +33,54 @@ func TestComputeIntervalMetricsWindowFiltering(t *testing.T) {
 	}
 }
 
+func TestOriginHealthLevelAndTLSEOFStateLabel(t *testing.T) {
+	if got := originHealthLevel(4, 4, 300); got != "good" {
+		t.Fatalf("4/4 fast want good, got %s", got)
+	}
+	if got := originHealthLevel(4, 4, 900); got != "warn" {
+		t.Fatalf("4/4 slow want warn, got %s", got)
+	}
+	if got := originHealthLevel(3, 4, 350); got != "warn" {
+		t.Fatalf("3/4 (75%%) want warn, got %s", got)
+	}
+	if got := originHealthLevel(39, 40, 350); got != "warn" {
+		t.Fatalf("39/40 want warn, got %s", got)
+	}
+	if got := originHealthLevel(2, 4, 350); got != "bad" {
+		t.Fatalf("2/4 (50%%) want bad, got %s", got)
+	}
+	if got := originHealthLevel(0, 4, 0); got != "bad" {
+		t.Fatalf("0/4 want bad, got %s", got)
+	}
+
+	now := time.Now()
+	eofSamples := []types.MonitorSample{
+		{Seq: 1, Timestamp: now.Add(-2 * time.Minute), OK: true, TotalMs: 280},
+		{Seq: 2, Timestamp: now.Add(-1 * time.Minute), OK: false, ProxyDialMs: 52, Error: "TLS 握手失败: EOF"},
+		{Seq: 3, Timestamp: now.Add(-30 * time.Second), OK: false, ProxyDialMs: 49, Error: "TLS 握手失败: EOF"},
+		{Seq: 4, Timestamp: now.Add(-10 * time.Second), OK: true, TotalMs: 310},
+	}
+	m := ComputeIntervalMetrics(eofSamples, Window15m)
+	if m.FailedCount != 2 || m.TLSEOFCount != 2 {
+		t.Fatalf("expected FailedCount=2 TLSEOFCount=2, got %+v", m)
+	}
+	pal := palette{}
+	_, _, lbl := monitorRouteStateStyle(pal, types.MonitorNodeStats{State: "down"}, m)
+	if lbl != "握手黑洞 · 50%" {
+		t.Fatalf("expected 握手黑洞 · 50%%, got %q", lbl)
+	}
+
+	dialFailSamples := []types.MonitorSample{
+		{Seq: 1, Timestamp: now.Add(-30 * time.Second), OK: false, Error: "代理建连失败: connection refused"},
+		{Seq: 2, Timestamp: now.Add(-10 * time.Second), OK: false, Error: "代理建连失败: i/o timeout"},
+	}
+	m2 := ComputeIntervalMetrics(dialFailSamples, Window15m)
+	_, _, lbl2 := monitorRouteStateStyle(pal, types.MonitorNodeStats{State: "down"}, m2)
+	if lbl2 != "掉线偏多 · 0%" {
+		t.Fatalf("expected 掉线偏多 · 0%%, got %q", lbl2)
+	}
+}
+
 func TestHeadlessRenderAllPages(t *testing.T) {
 	app := NewApp(netenv.EnvInfo{
 		PhysicalInterface: "en1",
